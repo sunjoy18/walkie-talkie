@@ -106,6 +106,7 @@ The simplest and most private setup is the office host described above. If you w
 2. On render.com: New → Blueprint → pick this repo. It reads `render.yaml` and creates a free web service. Set `WALKIE_CODE` when asked.
 3. In the service: Settings → Deploy Hook → copy the URL. Set **Auto-Deploy** to Off so GitHub Actions controls deploys.
 4. In GitHub: repo Settings → Secrets and variables → Actions → New secret named `RENDER_DEPLOY_HOOK` with that URL.
-5. From then on, every push to `main` runs tests and then deploys.
+5. Add the workflow: in GitHub open `deploy-workflow.yml`, click the pencil (edit), change the file name at the top to `.github/workflows/deploy.yml`, and commit. (A token needs the *Workflows* permission to push this file itself, so it is added by hand.)
+6. From then on, every push to `main` runs tests and then deploys.
 
 Render free plan notes: the service sleeps after 15 minutes with no HTTP or WebSocket traffic, and waking takes about a minute. The app sends a small keep-alive every 4 minutes while anyone has it open, so it stays awake during the day. 750 free hours per month covers one always-on service. Audio goes through Render's servers, so use a passcode.
