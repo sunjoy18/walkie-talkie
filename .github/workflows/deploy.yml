@@ -1,0 +1,39 @@
+name: Test and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: node --check server.js
+      - name: Smoke test
+        run: |
+          PLAIN_HTTP=1 PORT=3000 node server.js &
+          sleep 3
+          curl -fsS http://localhost:3000/healthz
+          curl -fsS http://localhost:3000/ | grep -q "Office Walkie"
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Render deploy
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then
+            echo "RENDER_DEPLOY_HOOK secret not set. Skipping deploy."
+            exit 0
+          fi
+          curl -fsS -X POST "$HOOK"

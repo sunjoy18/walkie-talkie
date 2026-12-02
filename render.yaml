@@ -1,0 +1,14 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: office-walkie
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: PLAIN_HTTP      # Render provides HTTPS, so the app serves plain HTTP behind it
+        value: "1"
+      - key: WALKIE_CODE     # set the office passcode in the Render dashboard
+        sync: false

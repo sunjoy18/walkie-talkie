@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Walkie">
+<title>Office Walkie</title>
+<style>
+  :root { --bg:#f4f5f7; --fg:#1b1d21; --muted:#6b7280; --card:#fff; --accent:#2563eb; --talk:#16a34a; --busy:#dc2626; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111317; --fg:#f1f2f4; --muted:#9aa0aa; --card:#1c1f26; --accent:#3b82f6; }
+  }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; }
+  body { background:var(--bg); color:var(--fg); font:16px/1.4 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
+         display:flex; flex-direction:column; align-items:center; padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom);
+         -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
+  main { width:100%; max-width:420px; flex:1; display:flex; flex-direction:column; gap:14px; padding:20px 0; }
+  h1 { font-size:20px; margin:0; display:flex; justify-content:space-between; align-items:center; }
+  #conn { font-size:13px; font-weight:500; color:var(--muted); }
+  .card { background:var(--card); border-radius:16px; padding:16px; }
+  input { width:100%; font-size:17px; padding:12px; border-radius:10px; border:1px solid #8884; background:transparent; color:inherit; -webkit-user-select:text; user-select:text; }
+  button { font:inherit; border:0; border-radius:12px; padding:14px; background:var(--accent); color:#fff; font-weight:600; width:100%; cursor:pointer; }
+  button.secondary { background:var(--card); color:var(--fg); border:1px solid #8884; }
+  [hidden] { display:none !important; }
+  #stage { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:18px; min-height:300px; }
+  #ptt { width:220px; height:220px; border-radius:50%; font-size:20px; line-height:1.3; touch-action:none; box-shadow:0 8px 24px #0003; transition:transform .08s, background .15s; }
+  #ptt.live { background:var(--busy); transform:scale(.96); }
+  #ptt.busy { background:#6b7280; }
+  #status { min-height:26px; font-size:18px; font-weight:600; text-align:center; }
+  #status.rx { color:var(--talk); }
+  #banner { background:#f59e0b; color:#000; text-align:center; font-weight:700; border-radius:12px; padding:12px; }
+  #roster { font-size:14px; color:var(--muted); text-align:center; }
+  small { color:var(--muted); }
+  #people { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; }
+  .chip { width:auto; padding:8px 14px; border-radius:999px; font-size:14px; background:var(--card); color:var(--fg); border:1px solid #8884; }
+  .chip.sel { background:var(--accent); color:#fff; border-color:var(--accent); }
+  #to { font-weight:600; color:var(--fg); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Office Walkie <span id="conn">Offline</span></h1>
+
+  <section id="login" class="card" style="display:flex; flex-direction:column; gap:12px;">
+    <label for="name">Your name</label>
+    <input id="name" maxlength="24" placeholder="e.g. Priya (Accounts)" autocomplete="off">
+    <input id="code" type="password" placeholder="Passcode (if your office set one)" autocomplete="off">
+    <button id="join">Join channel</button>
+    <small>Tapping Join turns on sound. Allow the microphone when asked.</small>
+  </section>
+
+  <section id="app" hidden style="display:flex; flex:1; flex-direction:column; gap:14px;">
+    <div id="banner" hidden></div>
+    <div id="people"></div>
+    <div id="stage">
+      <div id="status">Ready</div>
+      <button id="ptt">HOLD<br>TO TALK</button>
+      <small>Talking to: <span id="to">Everyone</span> · on a computer hold Space</small>
+    </div>
+    <button id="call" class="secondary">🔔 Call everyone</button>
+    <div id="roster"></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const RATE = 16000; // transmit rate (mono 16-bit PCM, ~32 KB/s)
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+              (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+let ws, ctx, name, stream, src, proc, wake;
+let held = false, talking = false, denied = false, nextTime = 0, bannerTimer;
+let myId = null, people = [], target = null; // target = person id, or null for Everyone
+const hearing = new Map(); // id -> { name, private } of people currently talking to me
+
+$('name').value = localStorage.getItem('walkie_name') || '';
+$('code').value = localStorage.getItem('walkie_code') || '';
+
+$('join').onclick = async () => {
+  if (location.protocol !== 'https:') {
+    alert('This page must be opened from the Walkie server, not as a file.\n\nOn the host computer run "npm start", then open the https://… address it prints.');
+    return;
+  }
+  name = $('name').value.trim() || 'Guest';
+  localStorage.setItem('walkie_name', name);
+  localStorage.setItem('walkie_code', $('code').value);
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  $('login').hidden = true;
+  $('app').hidden = false;
+  connect();
+  keepAwake();
+  // Desktop/Android: keep the mic ready so the first word isn't clipped.
+  // iPhone: open it only while talking, otherwise iOS makes playback very quiet.
+  if (!isIOS) openMic().catch(micError);
+};
+
+// ---------- connection ----------
+function connect() {
+  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+  ws = new WebSocket('wss://' + location.host);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { $('conn').textContent = '● Connected'; $('conn').style.color = 'var(--talk)';
+                      ws.send(JSON.stringify({ t: 'join', name, code: $('code').value })); };
+  ws.onclose = () => { $('conn').textContent = 'Reconnecting…'; $('conn').style.color = 'var(--busy)';
+                       setStatus('Ready'); setTimeout(connect, 2000); };
+  ws.onmessage = e => {
+    if (typeof e.data !== 'string') return play(e.data);
+    const m = JSON.parse(e.data);
+    if (m.t === 'welcome') myId = m.id;
+    else if (m.t === 'roster') {
+      people = m.people.filter(p => p.id !== myId);
+      if (target != null && !people.some(p => p.id === target)) target = null;
+      for (const id of [...hearing.keys()]) if (!m.people.some(p => p.id === id)) hearing.delete(id);
+      renderPeople(); refreshStatus();
+      $('roster').textContent = 'Online (' + m.people.length + '): ' + m.people.map(p => p.name).join(', ');
+    }
+    else if (m.t === 'talking') { hearing.set(m.id, { name: m.name, private: m.private }); refreshStatus(); }
+    else if (m.t === 'idle') { hearing.delete(m.id); if (!hearing.size) nextTime = 0; refreshStatus(); }
+    else if (m.t === 'busy') { denied = true; talking = false; setStatus(m.by + ' is busy, wait…'); ui(); }
+    else if (m.t === 'cutoff') { talking = false; setStatus('Transmission ended'); ui(); }
+    else if (m.t === 'ping') incomingCall(m.from, m.private);
+    else if (m.t === 'denied') { alert('Wrong passcode.'); localStorage.removeItem('walkie_code'); location.reload(); }
+  };
+}
+
+function refreshStatus() {
+  if (talking) return setStatus('Talking…');
+  if (hearing.size) {
+    const h = [...hearing.values()][0];
+    return setStatus(h.name + (h.private ? ' (private)' : '') + ' is talking…', true);
+  }
+  setStatus('Ready');
+}
+
+function targetName() { const p = people.find(p => p.id === target); return p ? p.name : 'Everyone'; }
+
+function renderPeople() {
+  const box = $('people'); box.innerHTML = '';
+  const mk = (label, id) => {
+    const b = document.createElement('button');
+    b.className = 'chip' + (target === id ? ' sel' : '');
+    b.textContent = label;
+    b.onclick = () => { target = id; renderPeople(); };
+    box.appendChild(b);
+  };
+  mk('Everyone', null);
+  people.forEach(p => mk(p.name, p.id));
+  $('to').textContent = targetName();
+  $('call').textContent = '🔔 Call ' + targetName();
+}
+
+function setStatus(text, rx) { const s = $('status'); s.textContent = text; s.className = rx ? 'rx' : ''; }
+
+// ---------- receiving ----------
+function play(buf) {
+  const i16 = new Int16Array(buf), f = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f[i] = i16[i] / 32768;
+  const ab = ctx.createBuffer(1, f.length, RATE);
+  ab.copyToChannel(f, 0);
+  const s = ctx.createBufferSource();
+  s.buffer = ab; s.connect(ctx.destination);
+  const now = ctx.currentTime;
+  if (nextTime < now + 0.05) nextTime = now + 0.1; // small jitter buffer
+  s.start(nextTime);
+  nextTime += ab.duration;
+}
+
+// ---------- transmitting ----------
+async function openMic() {
+  if (stream) return;
+  stream = await navigator.mediaDevices.getUserMedia(
+    { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  src = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(2048, 1, 1);
+  proc.onaudioprocess = e => {
+    if (!talking || !ws || ws.readyState !== 1) return;
+    ws.send(downsample(e.inputBuffer.getChannelData(0), ctx.sampleRate));
+  };
+  src.connect(proc);
+  proc.connect(ctx.destination); // outputs silence; required for the node to run
+}
+
+function closeMic() {
+  if (proc) proc.disconnect();
+  if (src) src.disconnect();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = src = proc = null;
+}
+
+function downsample(data, rate) {
+  const ratio = rate / RATE, n = Math.floor(data.length / ratio), out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor(i * ratio), b = Math.max(a + 1, Math.floor((i + 1) * ratio));
+    let sum = 0; for (let j = a; j < b; j++) sum += data[j];
+    out[i] = Math.max(-1, Math.min(1, sum / (b - a))) * 32767;
+  }
+  return out.buffer;
+}
+
+async function press() {
+  if (held || !ws || ws.readyState !== 1) return;
+  held = true; denied = false;
+  ws.send(JSON.stringify({ t: 'start', to: target }));
+  try { await openMic(); } catch (err) { micError(err); held = false; ws.send(JSON.stringify({ t: 'stop' })); return; }
+  if (held && !denied) { talking = true; setStatus('Talking to ' + targetName() + '…'); }
+  ui();
+}
+
+function release() {
+  if (!held) return;
+  held = false; talking = false;
+  if (!denied) ws.send(JSON.stringify({ t: 'stop' }));
+  if (isIOS) closeMic();
+  refreshStatus(); ui();
+}
+
+function ui() {
+  $('ptt').className = talking ? 'live' : (held && denied ? 'busy' : '');
+  $('ptt').innerHTML = talking ? 'TALKING…<br>release to stop' : 'HOLD<br>TO TALK';
+}
+
+function micError(err) {
+  alert('Microphone is blocked. Allow microphone access for this page in your browser settings, then reload.\n\n' + err.message);
+}
+
+// ---------- push-to-talk controls ----------
+const btn = $('ptt');
+btn.addEventListener('pointerdown', e => { btn.setPointerCapture(e.pointerId); press(); });
+['pointerup', 'pointercancel', 'lostpointercapture'].forEach(ev => btn.addEventListener(ev, release));
+btn.addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat && e.target.tagName !== 'INPUT' && !$('app').hidden) { e.preventDefault(); press(); } });
+addEventListener('keyup',   e => { if (e.code === 'Space') release(); });
+
+// ---------- "come here" call ----------
+$('call').onclick = () => {
+  ws.send(JSON.stringify({ t: 'ping', to: target })); // rings others only, never this device
+  const b = $('call'), label = b.textContent;
+  b.textContent = '✓ Called ' + targetName();
+  setTimeout(() => { b.textContent = label; }, 1800);
+};
+
+function incomingCall(from, priv) {
+  chime(); if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
+  const b = $('banner'); b.textContent = '🔔 ' + from + (priv ? ' is calling you' : ' is calling everyone'); b.hidden = false;
+  clearTimeout(bannerTimer); bannerTimer = setTimeout(() => b.hidden = true, 8000);
+}
+
+function chime() {
+  const t = ctx.currentTime;
+  [880, 660, 880].forEach((hz, i) => {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.frequency.value = hz; o.connect(g); g.connect(ctx.destination);
+    g.gain.setValueAtTime(0.0001, t + i * 0.22);
+    g.gain.exponentialRampToValueAtTime(0.4, t + i * 0.22 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.22 + 0.2);
+    o.start(t + i * 0.22); o.stop(t + i * 0.22 + 0.21);
+  });
+}
+
+// ---------- stay alive ----------
+setInterval(() => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'hb' })); }, 240000);
+async function keepAwake() { try { wake = await navigator.wakeLock.request('screen'); } catch (_) {} }
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && ctx) { ctx.resume(); keepAwake(); connect(); }
+});
+</script>
+</body>
+</html>
